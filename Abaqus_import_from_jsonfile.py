@@ -1,307 +1,397 @@
-"""Abaqus/CAE > File > Run Script.
+# -*- coding: utf-8 -*-
+"""Abaqus/CAE Python importer for the companion Grasshopper schema_version=3 JSON.
 
-Imports model_config.json from the Rhino 8 / Grasshopper X-axis SI exporter.
-
-FIX: Do not pass generator expressions to Abaqus-overridden sum().
-     Explicit XYZ distance calculations avoid the reported TypeError.
+Run inside ABAQUS/CAE: File > Run Script.
+Choose the JSON file interactively on every run (Cancel aborts the import).
 
 Creates:
-  - Solid concrete (global YZ section extruded along GLOBAL +X in assembly)
-  - Longitudinal Ø16 rebar and stirrup Ø8 rebar as 3D wire centerlines
-  - Linear elastic concrete/steel materials, and solid/truss sections
-  - Assembly instances and a saved .cae database
+- One rectangular 3D concrete solid, global longitudinal direction = X
+- T3D2 truss elements for both reinforcement families, embedded into C3D8 host
+- EXACT seed counts on rectangular concrete edges and on rebar wires
+- Reference points at bottom/top end-face centers
+- Whole-face kinematic couplings, all 6 DOFs selected
+- Initial-step displacement BCs controlled by Grasshopper 6x True/False values
+- Static-1 step; NO imposed loads or job submission
+- A CAE database saved in the JSON directory
 
-No mesh seeds, element types, mesh, steps, loads, supports, BCs,
-interactions/embedded regions, reference points, couplings or jobs.
-
-JSON units must be SI: m, N, Pa. E moduli are read in Pa, and
-truss cross-sectional areas are created in m^2.
-
-IMPORTANT: Abaqus BaseSolidExtrude runs along the PART's local +Z axis.
-The Concrete instance is rotated +120 degrees around (1,1,1) so:
-   part (sketch-X, sketch-Y, extrude-Z) -> assembly (Y, Z, X)
-All rebar coordinates come from Grasshopper already in GLOBAL XYZ and are
-NOT rotated again. View the ASSEMBLY (not the concrete part's local view)
-for the column aligned with global +X.
-
-Uses schema_version=2, compatible with Grasshopper_export_Abaqus_X_axis_SI.py.
-Abaqus API must run inside Abaqus/CAE (not standard Python).
+All inputs in JSON are already converted to SI (m, N, Pa).
+The Rhino input section MUST be a straight-axis, Y/Z-aligned rectangle.
+Each longitudinal bar is a straight X-directed centerline (2 endpoints),
+and each stirrup is a closed 4-sided rectangle (4 corners).
 """
 
-from abaqus import mdb, getInput
-from abaqusConstants import THREE_D, DEFORMABLE_BODY, ON, SEPARATE, CARTESIAN
-import os
-import sys
 import json
 import math
+import os
+import sys
+import base64
+import subprocess
 
-# Optional: Set the FULL path to skip the path popup in Abaqus/CAE.
-# Example: CONFIG_JSON = r'C:\projects\RC_column\model_config.json'
-CONFIG_JSON = r''
+from abaqus import mdb, getInput
+from abaqusConstants import (THREE_D, DEFORMABLE_BODY, ON, OFF,
+                            IMPRINT, STANDARD, STRUCTURED, HEX,
+                            C3D8, T3D2, FIXED, WHOLE_SURFACE,
+                            KINEMATIC, UNSET, UNIFORM, CARTESIAN, ABSOLUTE, UNION)
+import regionToolset
+import mesh
 
-
-def locate_json():
-    if CONFIG_JSON.strip():
-        candidate = os.path.abspath(os.path.normpath(CONFIG_JSON.strip().strip('"')))
-        if not os.path.isfile(candidate):
-            raise IOError('CONFIG_JSON does not exist: {}'.format(candidate))
-        return candidate
-
-    args = sys.argv
-    if '--' in args:
-        i = args.index('--')
-        if i + 1 < len(args) and os.path.isfile(args[i + 1]):
-            return os.path.abspath(args[i + 1])
-
-    candidate = getInput(
-        prompt='Enter full path to Grasshopper model_config.json (SI; X axis):',
-        default=os.path.join(os.getcwd(), 'model_config.json'))
-    if candidate is None or not str(candidate).strip():
-        raise RuntimeError('Cancelled: no JSON path entered.')
-    candidate = os.path.abspath(os.path.normpath(str(candidate).strip().strip('"')))
-    if not os.path.isfile(candidate):
-        raise IOError('Cannot find JSON file: {}'.format(candidate))
-    return candidate
+# Initial directory only: no JSON file is ever selected automatically.
+JSON_START_DIR = r"C:\Users\malth\OneDrive - Danmarks Tekniske Universitet\Autumn 2026 Project Family - General\BEng_Malthe&Christian&Carlo\Calculations\Final abaqus modelling\Abaqus_model\jsonfiles"
+MODEL_NAME = 'RC_Column'
+CAE_NAME = 'RC_Column_Embedded.cae'
+GEOM_TOL = 1.0e-6
 
 
-def finite_number(raw, name):
-    try:
-        value = float(raw)
-    except (TypeError, ValueError):
-        raise ValueError('{} must be numeric.'.format(name))
-    # math.isfinite is not available in every Abaqus Python version.
-    if math.isnan(value) or math.isinf(value):
-        raise ValueError('{} must be finite.'.format(name))
-    return value
-
-
-def positive(raw, name):
-    v = finite_number(raw, name)
-    if v <= 0.0:
-        raise ValueError('{} must be positive.'.format(name))
-    return v
-
-
-def poisson(raw, name):
-    v = finite_number(raw, name)
-    if not (-1.0 < v < 0.5):
-        raise ValueError('{} must satisfy -1 < nu < 0.5.'.format(name))
-    return v
-
-
-def polygon_yz(raw):
-    """Each (Y,Z) point is entered as (sketch X,sketch Y) before rotation."""
-    pts = []
-    for p in raw:
-        if len(p) < 2:
-            raise ValueError('Invalid cross-section vertex: {}'.format(p))
-        pts.append((finite_number(p[0], 'section Y'),
-                    finite_number(p[1], 'section Z')))
-    if len(pts) > 2 and pts[0] == pts[-1]:
-        pts.pop()
-    if len(pts) < 3:
-        raise ValueError('Concrete YZ cross-section must have at least 3 vertices.')
-    if len(set(pts)) < 3:
-        raise ValueError('Concrete YZ cross-section has too few distinct vertices.')
-    signed_area2 = 0.0
-    for i in range(len(pts)):
-        j = (i + 1) % len(pts)
-        signed_area2 += pts[i][0]*pts[j][1] - pts[j][0]*pts[i][1]
-    if abs(signed_area2) < 1.0e-12:  # m^2 times 2
-        raise ValueError('Concrete YZ cross-section has zero or negligible area.')
-    if signed_area2 < 0:
-        pts.reverse()
-    return pts
-
-
-def distance_squared(p, q):
-    """Squared 3D distance without sum(generator), for Abaqus compatibility."""
-    dx = p[0] - q[0]
-    dy = p[1] - q[1]
-    dz = p[2] - q[2]
-    return dx * dx + dy * dy + dz * dz
-
-
-def rebar_segments(curves, closed, name, L):
-    """Convert actual global XYZ curve vertices in m into Abaqus line segments."""
-    segments = []
-    n_curves = 0
-    x_tolerance = 1.0e-6  # meters
-    for curve in curves:
-        n_curves += 1
-        pts = []
-        for p in curve:
-            if len(p) < 3:
-                raise ValueError('{} curve {} has a malformed XYZ point.'.format(name, n_curves))
-            q = (finite_number(p[0], 'X'), finite_number(p[1], 'Y'),
-                 finite_number(p[2], 'Z'))
-            if not -x_tolerance <= q[0] <= L + x_tolerance:
-                raise ValueError(
-                    '{} curve {}: X={} m outside concrete X=[0,{}] m.'.format(
-                        name, n_curves, q[0], L))
-            if not pts or distance_squared(q, pts[-1]) > 1.0e-18:
-                pts.append(q)
-        if closed and len(pts) > 2 and distance_squared(pts[0], pts[-1]) <= 1.0e-18:
-            pts.pop()
-        if len(pts) < (3 if closed else 2):
-            raise ValueError('{} curve {}: too few distinct points.'.format(name, n_curves))
-        if closed:
-            pts.append(pts[0])
-        for i in range(len(pts) - 1):
-            p0, p1 = pts[i], pts[i + 1]
-            if distance_squared(p0, p1) > 1.0e-18:
-                segments.append((p0, p1))
-    return segments, n_curves
-
-
-def wire_part(model, name, segments, section):
-    if not segments:
+def choose_json_file():
+    start_dir = JSON_START_DIR
+    if not os.path.isdir(start_dir):
+        start_dir = os.getcwd()
+    if os.name == 'nt':
+        # Use a separate Windows file dialog, without depending on Tkinter.
+        # Base64 preserves non-ASCII characters in Windows paths.
+        ps = r"""
+Add-Type -AssemblyName System.Windows.Forms
+$d = New-Object System.Windows.Forms.OpenFileDialog
+$d.Title = 'Select Grasshopper model JSON'
+$d.Filter = 'JSON files (*.json)|*.json'
+$d.InitialDirectory = $env:RC_JSON_START_DIR
+$d.CheckFileExists = $true
+$d.Multiselect = $false
+$owner = New-Object System.Windows.Forms.Form
+$owner.TopMost = $true
+try {
+    if ($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
+        [Console]::WriteLine([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($d.FileName)))
+    } else {
+        [Console]::WriteLine('CANCEL')
+    }
+} finally {
+    $d.Dispose()
+    $owner.Dispose()
+}
+"""
+        try:
+            env = os.environ.copy()
+            env['RC_JSON_START_DIR'] = start_dir
+            proc = subprocess.Popen(
+                ['powershell.exe', '-NoProfile', '-STA', '-Command', ps],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+            out, err = proc.communicate()
+            if proc.returncode != 0:
+                raise RuntimeError(str(err))
+            result = out.strip()
+            if result == b'CANCEL':
+                return None
+            if not result:
+                raise RuntimeError('File dialog returned no result')
+            selected = base64.b64decode(result).decode('utf-8')
+            if not os.path.isfile(selected):
+                raise RuntimeError('Selected file not found')
+            return selected
+        except Exception as exc:
+            print('Windows file dialog unavailable; using Abaqus input dialog: %s' % exc)
+    # Native Abaqus fallback: paste the full path or cancel.
+    value = getInput('Enter full path to the Grasshopper JSON file:')
+    if value is None or not value.strip():
         return None
-    part = model.Part(name=name, dimensionality=THREE_D, type=DEFORMABLE_BODY)
-    part.WirePolyLine(points=tuple(segments), mergeType=SEPARATE, meshable=ON)
-    region = part.Set(name='ALL_REBAR_EDGES', edges=part.edges)
-    part.SectionAssignment(region=region, sectionName=section)
-    return part
+    return value.strip().strip('"')
 
 
-def unique_name(base, existing):
-    if base not in existing:
-        return base
-    i = 2
-    while '{}_{}'.format(base, i) in existing:
-        i += 1
-    return '{}_{}'.format(base, i)
-
-
-def unique_cae_file(folder, base):
-    candidate = os.path.join(folder, base + '.cae')
-    i = 2
-    while os.path.exists(candidate):
-        candidate = os.path.join(folder, '{}_{}.cae'.format(base, i))
-        i += 1
-    return candidate
-
-
-def read_config(path):
+def read_configuration():
+    path = choose_json_file()
+    if path is None:
+        return None, None
+    path = os.path.abspath(os.path.expanduser(path))
+    if not os.path.isfile(path):
+        raise IOError('Selected JSON file not found: %s' % path)
+    if os.path.splitext(path)[1].lower() != '.json':
+        raise ValueError('Please select a .json file')
     with open(path, 'r') as f:
         cfg = json.load(f)
-
-    if cfg.get('schema_version') != 2:
-        raise ValueError('Expected Grasshopper schema_version=2 (X axis and SI).')
-    units = cfg.get('units')
-    if units != {'length': 'm', 'force': 'N', 'stress': 'Pa'}:
-        raise ValueError('Expected SI units {length:m, force:N, stress:Pa}. Got: {}'.format(units))
-    geo = cfg['geometry']
-    if geo.get('column_axis') != 'X':
-        raise ValueError('Expected geometry.column_axis = X.')
-    origin = geo.get('column_origin_xyz', [0.0, 0.0, 0.0])
-    if len(origin) != 3:
-        raise ValueError('column_origin_xyz must have exactly three values.')
-    for val in origin:
-        if abs(finite_number(val, 'origin')) > 1.0e-9:
-            raise ValueError('Only column_origin_xyz=[0,0,0] is supported.')
-
-    L = positive(geo['column_length'], 'ColumnLength [m]')
-    yz = polygon_yz(geo['concrete_boundary_yz'])
-    mat = cfg['materials']
-    Ec = positive(mat['concrete']['E'], 'Concrete Ec [Pa]')
-    Es = positive(mat['steel']['E'], 'Steel Es [Pa]')
-    nu_c = poisson(mat['concrete']['nu'], 'NuC')
-    nu_s = poisson(mat['steel']['nu'], 'NuS')
-    sec = cfg['sections']
-    dlong = positive(sec['longitudinal_diameter'], 'Long diameter [m]')
-    dstir = positive(sec['stirrup_diameter'], 'Stirrup diameter [m]')
-    if not (0.001 <= dlong <= 0.1 and 0.001 <= dstir <= 0.1):
-        raise ValueError('Diameters must be in METERS (e.g. 0.016 / 0.008).')
-
-    longitudinal, n_long = rebar_segments(
-        geo.get('longitudinal_curves', []), False, 'Longitudinal', L)
-    stirrups, n_stir = rebar_segments(
-        geo.get('stirrup_curves', []), True, 'Stirrup', L)
-
-    return (L, yz, Ec, Es, nu_c, nu_s, dlong, dstir,
-            longitudinal, stirrups, n_long, n_stir)
+    if cfg.get('schema_version') != 3:
+        raise ValueError('Requires schema_version=3 Grasshopper exporter')
+    if cfg.get('units',{}).get('length') != 'm':
+        raise ValueError('Expected length unit m in JSON')
+    if cfg['geometry'].get('column_axis') != 'X':
+        raise ValueError('Only global +X columns supported')
+    return cfg, path
 
 
-def main():
-    config_path = locate_json()
-    (L, yz, Ec, Es, nu_c, nu_s, dlong, dstir,
-     longitudinal, stirrups, n_long, n_stir) = read_config(config_path)
+def validated_geometry(cfg):
+    g = cfg['geometry']
+    L = float(g['column_length'])
+    yz = g['concrete_boundary_yz']
+    if len(yz) != 4:
+        raise ValueError('Concrete boundary must contain exactly 4 rectangle corners')
+    ymin = min(p[0] for p in yz)
+    ymax = max(p[0] for p in yz)
+    zmin = min(p[1] for p in yz)
+    zmax = max(p[1] for p in yz)
+    for y,z in [(ymin,zmin),(ymin,zmax),(ymax,zmin),(ymax,zmax)]:
+        if not any(abs(p[0]-y)<1e-5 and abs(p[1]-z)<1e-5 for p in yz):
+            raise ValueError('Concrete section is not a global YZ-aligned rectangle')
+    if min(ymax-ymin,zmax-zmin,L) <= 0:
+        raise ValueError('Invalid concrete section or column length')
+    m = cfg['mesh']
+    for field in ('concrete_x','concrete_y','concrete_z','longitudinal_x','stirrup_per_side'):
+        value = m[field]
+        if isinstance(value,bool) or int(value)!=value or value<1:
+            raise ValueError('Invalid mesh count: '+field)
+    supports = cfg['supports']
+    for key, x in [('bottom',0.0),('top',L)]:
+        p = supports[key]['point_xyz']
+        if (len(p)!=3 or abs(p[0]-x)>GEOM_TOL or
+            abs(p[1]-(ymin+ymax)/2.)>GEOM_TOL or
+            abs(p[2]-(zmin+zmax)/2.)>GEOM_TOL):
+            raise ValueError('Reference point '+key+' must be at section center of end face')
+        vals = supports[key]['fixed']
+        if len(vals)!=6 or not all(type(v)==bool for v in vals):
+            raise ValueError(key+' BC must provide six JSON booleans')
+    if supports.get('coupling_type') != 'KINEMATIC' or supports.get('couple_all_dofs') is not True:
+        raise ValueError('Importer requires 6-DOF kinematic couplings')
+    return L, (ymin,ymax,zmin,zmax)
 
-    model_name = unique_name('GH_RC_Column_X_SI', mdb.models)
-    model = mdb.Model(name=model_name)
 
-    conc_mat = model.Material(name='Concrete_Elastic')
-    conc_mat.Elastic(table=((Ec, nu_c),))
-    steel_mat = model.Material(name='Steel_Elastic')
-    steel_mat.Elastic(table=((Es, nu_s),))
+def make_materials(model, cfg):
+    c = cfg['materials']['concrete']
+    s = cfg['materials']['steel']
+    material = model.Material(name='Concrete')
+    material.Elastic(table=((float(c['E']),float(c['nu'])),))
+    material = model.Material(name='Steel')
+    material.Elastic(table=((float(s['E']),float(s['nu'])),))
+    model.HomogeneousSolidSection(name='ConcreteSection',material='Concrete',thickness=None)
+    r1 = float(cfg['sections']['longitudinal_diameter'])
+    r2 = float(cfg['sections']['stirrup_diameter'])
+    model.TrussSection(name='LongitudinalSection',material='Steel',area=math.pi*r1*r1/4.)
+    model.TrussSection(name='StirrupSection',material='Steel',area=math.pi*r2*r2/4.)
 
-    model.HomogeneousSolidSection(name='ConcreteSection', material='Concrete_Elastic')
-    model.TrussSection(name='LongitudinalSection', material='Steel_Elastic',
-                       area=math.pi * dlong**2 / 4.0)
-    model.TrussSection(name='StirrupSection', material='Steel_Elastic',
-                       area=math.pi * dstir**2 / 4.0)
 
-    # Abaqus sketches in local XY and extrudes along local Z.
-    # Here sketch X is GLOBAL Y; sketch Y is GLOBAL Z after assembly rotation.
-    ymin = yz[0][0]
-    ymax = yz[0][0]
-    zmin = yz[0][1]
-    zmax = yz[0][1]
-    for y, z in yz[1:]:
-        ymin = min(ymin, y)
-        ymax = max(ymax, y)
-        zmin = min(zmin, z)
-        zmax = max(zmax, z)
-    size = max(ymax - ymin, zmax - zmin, 0.1)
-    sketch = model.ConstrainedSketch(name='ConcreteSection_YZ', sheetSize=4.0*size)
-    for i, pt in enumerate(yz):
-        sketch.Line(point1=pt, point2=yz[(i + 1) % len(yz)])
+def make_concrete(model, L, dims, mesh_cfg):
+    ymin,ymax,zmin,zmax = dims
+    # Part local coordinates: x_local = Y_global, y_local = Z_global,
+    # z_local = X_global. The assembly is rotated by +120 deg about (1,1,1)
+    # to map (x_local, y_local, z_local) -> (Y_global, Z_global, X_global).
+    sketch = model.ConstrainedSketch(name='ConcreteSectionSketch',sheetSize=max(10.0,4.*L))
+    sketch.rectangle(point1=(ymin,zmin),point2=(ymax,zmax))
+    p = model.Part(name='Concrete', dimensionality=THREE_D,type=DEFORMABLE_BODY)
+    p.BaseSolidExtrude(sketch=sketch,depth=L)
+    p.SectionAssignment(region=regionToolset.Region(cells=p.cells[:]),
+                        sectionName='ConcreteSection')
+    if len(p.cells)!=1:
+        raise RuntimeError('Concrete is not one continuous solid')
 
-    concrete = model.Part(name='Concrete', dimensionality=THREE_D,
-                          type=DEFORMABLE_BODY)
-    concrete.BaseSolidExtrude(sketch=sketch, depth=L)
-    concrete_set = concrete.Set(name='ALL_CONCRETE', cells=concrete.cells)
-    concrete.SectionAssignment(region=concrete_set, sectionName='ConcreteSection')
+    groups = {'y':[], 'z':[], 'x':[]}
+    for edge in p.edges:
+        v = edge.getVertices()
+        if len(v)!=2:
+            raise RuntimeError('Concrete contains non-straight geometry edge')
+        a = p.vertices[v[0]].pointOn[0]
+        b = p.vertices[v[1]].pointOn[0]
+        d = [abs(a[k]-b[k]) for k in range(3)]
+        if len([x for x in d if x > GEOM_TOL]) != 1:
+            raise RuntimeError('Expected axis-aligned concrete edges')
+        # Local x=global Y; local y=global Z; local z=global X.
+        local_axis = d.index(max(d))
+        groups[('y','z','x')[local_axis]].append(edge)
+    if any(len(groups[axis])!=4 for axis in ('x','y','z')):
+        raise RuntimeError('Concrete should have 4 edges parallel to each axis')
 
-    longitudinal_part = wire_part(model, 'Longitudinal', longitudinal,
-                                  'LongitudinalSection')
-    stirrup_part = wire_part(model, 'Stirrups', stirrups, 'StirrupSection')
+    p.seedEdgeByNumber(edges=tuple(groups['x']),number=int(mesh_cfg['concrete_x']),constraint=FIXED)
+    p.seedEdgeByNumber(edges=tuple(groups['y']),number=int(mesh_cfg['concrete_y']),constraint=FIXED)
+    p.seedEdgeByNumber(edges=tuple(groups['z']),number=int(mesh_cfg['concrete_z']),constraint=FIXED)
+    p.setMeshControls(regions=p.cells[:],elemShape=HEX,technique=STRUCTURED)
+    p.setElementType(regions=(p.cells[:],),
+                     elemTypes=(mesh.ElemType(elemCode=C3D8,elemLibrary=STANDARD),))
+    p.generateMesh()
+    expected = int(mesh_cfg['concrete_x']*mesh_cfg['concrete_y']*mesh_cfg['concrete_z'])
+    if len(p.elements)!=expected:
+        raise RuntimeError('Concrete mesh produced %s elements; expected %s' %
+                           (len(p.elements),expected))
+    return p
 
-    assembly = model.rootAssembly
-    assembly.DatumCsysByDefault(CARTESIAN)
-    assembly.Instance(name='Concrete-1', part=concrete, dependent=ON)
 
-    # Local (x,y,z) -> global (z,x,y), i.e. concrete length Z -> GLOBAL X.
-    # Positive right-hand +120 degrees about the (1,1,1) diagonal.
-    assembly.rotate(instanceList=('Concrete-1',),
-                    axisPoint=(0.0, 0.0, 0.0),
-                    axisDirection=(1.0, 1.0, 1.0), angle=120.0)
+def segments_for_curves(curves, closed, kind):
+    segments = []
+    expected_edges = 0
+    for i, curve in enumerate(curves):
+        if closed:
+            if len(curve)!=4:
+                raise ValueError('%s %s is not a four-sided stirrup' % (kind,i+1))
+            if any(abs(p[0]-curve[0][0])>GEOM_TOL for p in curve):
+                raise ValueError('Stirrup %s is not at a constant global X' % (i+1))
+            indices = [(0,1),(1,2),(2,3),(3,0)]
+        else:
+            if len(curve)!=2:
+                raise ValueError('Longitudinal bar %s must have 2 endpoints' % (i+1))
+            if (abs(curve[0][1]-curve[1][1])>GEOM_TOL or
+                abs(curve[0][2]-curve[1][2])>GEOM_TOL):
+                raise ValueError('Longitudinal bar %s must be parallel to X' % (i+1))
+            indices = [(0,1)]
+        for a,b in indices:
+            segments.append((tuple(float(v) for v in curve[a]),
+                             tuple(float(v) for v in curve[b])))
+            expected_edges+=1
+    return tuple(segments),expected_edges
 
-    # GH wires are already GLOBAL XYZ; do not transform them again.
-    if longitudinal_part is not None:
-        assembly.Instance(name='Longitudinal-1', part=longitudinal_part, dependent=ON)
-    if stirrup_part is not None:
-        assembly.Instance(name='Stirrups-1', part=stirrup_part, dependent=ON)
-    assembly.regenerate()
 
-    output_path = unique_cae_file(os.path.dirname(config_path),
-                                  'GH_RC_Column_X_SI')
-    mdb.saveAs(pathName=output_path)
+def make_rebar(model, curves, name, section, closed, seeds):
+    segments, expected_edges = segments_for_curves(curves,closed,name)
+    if expected_edges==0:
+        return None
+    p = model.Part(name=name,dimensionality=THREE_D,type=DEFORMABLE_BODY)
+    p.WirePolyLine(points=segments,mergeType=IMPRINT,meshable=ON)
+    if len(p.edges)!=expected_edges:
+        raise RuntimeError('%s has %s edges, expected %s. '
+                           'Check duplicate/repeated/overlapping centerlines.' %
+                           (name,len(p.edges),expected_edges))
+    p.SectionAssignment(region=regionToolset.Region(edges=p.edges[:]),sectionName=section)
+    p.seedEdgeByNumber(edges=p.edges[:],number=int(seeds),constraint=FIXED)
+    p.setElementType(regions=(p.edges[:],),
+                     elemTypes=(mesh.ElemType(elemCode=T3D2,elemLibrary=STANDARD),))
+    p.generateMesh()
+    n_expected=expected_edges*int(seeds)
+    if len(p.elements)!=n_expected:
+        raise RuntimeError('%s has %s FE elements; expected %s' %
+                           (name,len(p.elements),n_expected))
+    return p
 
-    print('Abaqus model: {}'.format(model_name))
-    print('Saved: {}'.format(output_path))
-    print('Global concrete axis: X=0 to X={:.6g} m'.format(L))
-    print('Concrete sketch coordinates = (global Y, global Z); instance rotated +120 deg')
-    print('Longitudinal curves: {}; wire edges: {}'.format(n_long, len(longitudinal)))
-    print('Stirrup curves: {}; wire edges: {}'.format(n_stir, len(stirrups)))
-    print('Diameters: long = {:.6g} m, stirrup = {:.6g} m'.format(dlong, dstir))
-    print('Materials: Ec={:.6g} Pa, Es={:.6g} Pa (Poisson: {}, {})'.format(
-        Ec, Es, nu_c, nu_s))
-    print('NOT created: mesh sizes/seeds, mesh, element types, embedded constraints,')
-    print('             loads, supports/BCs, steps, jobs, or analysis outputs.')
-    print('Inspect ASSEMBLY: concrete and rebar are in the same global XYZ system.')
+
+def create_end_surface(assembly, inst, x, name):
+    # Verify all face vertices are on the end plane, then pass a native
+    # FaceArray slice rather than a tuple of individual Face objects.
+    indices=[]
+    for face in inst.faces:
+        vertices=face.getVertices()
+        if vertices and all(abs(inst.vertices[i].pointOn[0][0]-x) <= GEOM_TOL
+                            for i in vertices):
+            indices.append(face.index)
+    if len(indices)!=1:
+        raise RuntimeError('%s should contain one end face at X=%g; found %s' %
+                           (name,x,len(indices)))
+    i=indices[0]
+    return assembly.Surface(name=name,side1Faces=inst.faces[i:i+1])
+
+
+def create_reference_and_coupling(model,assembly,surface,xyz,suffix):
+    rpfeature = assembly.ReferencePoint(point=tuple(xyz))
+    rp = assembly.referencePoints[rpfeature.id]
+    rp_set = assembly.Set(name='RP_'+suffix,referencePoints=(rp,))
+    model.Coupling(name='COUPLING_'+suffix,
+                   controlPoint=rp_set,surface=surface,
+                   influenceRadius=WHOLE_SURFACE,
+                   couplingType=KINEMATIC,
+                   localCsys=None,
+                   u1=ON,u2=ON,u3=ON,ur1=ON,ur2=ON,ur3=ON)
+    return rp_set
+
+
+def make_bc(model,region,fixed,suffix):
+    if not any(fixed):
+        print('All DOFs free at RP_'+suffix+'; no BC created there.')
+        return
+    dofs=[0.0 if v else UNSET for v in fixed]
+    model.DisplacementBC(name='BC_'+suffix,createStepName='Initial',
+                         region=region,
+                         u1=dofs[0],u2=dofs[1],u3=dofs[2],
+                         ur1=dofs[3],ur2=dofs[4],ur3=dofs[5],
+                         amplitude=UNSET,distributionType=UNIFORM)
+
+
+def build():
+    cfg,path=read_configuration()
+    if cfg is None:
+        print('Import cancelled. No model changed.')
+        return
+    L,dims=validated_geometry(cfg)
+    mesh_cfg=cfg['mesh']
+    if MODEL_NAME in mdb.models:
+        del mdb.models[MODEL_NAME]
+    model=mdb.Model(name=MODEL_NAME)
+    make_materials(model,cfg)
+    pcon=make_concrete(model,L,dims,mesh_cfg)
+    plong=make_rebar(model,cfg['geometry']['longitudinal_curves'],
+                    'Longitudinal','LongitudinalSection',False,
+                    mesh_cfg['longitudinal_x'])
+    pstir=make_rebar(model,cfg['geometry']['stirrup_curves'],
+                    'Stirrups','StirrupSection',True,
+                    mesh_cfg['stirrup_per_side'])
+
+    a=model.rootAssembly
+    a.DatumCsysByDefault(CARTESIAN)
+    a.Instance(name='Concrete-1',part=pcon,dependent=ON)
+    a.rotate(instanceList=('Concrete-1',),axisPoint=(0.0,0.0,0.0),
+             axisDirection=(1.0,1.0,1.0),angle=120.0)
+    if plong is not None:
+        a.Instance(name='Longitudinal-1',part=plong,dependent=ON)
+    if pstir is not None:
+        a.Instance(name='Stirrups-1',part=pstir,dependent=ON)
+    a.regenerate()
+    ci=a.instances['Concrete-1']
+
+    # Verify instance rotation: bounding box must be [0,L] in global X.
+    bbox=ci.vertices.getBoundingBox()
+    low,high=bbox['low'],bbox['high']
+    ymin,ymax,zmin,zmax=dims
+    targets=((0.0,L),(ymin,ymax),(zmin,zmax))
+    for i,(low_expected,high_expected) in enumerate(targets):
+        if abs(low[i]-low_expected)>GEOM_TOL or abs(high[i]-high_expected)>GEOM_TOL:
+            raise RuntimeError('Concrete instance is not oriented along global +X; bbox='+str(bbox))
+
+    host=a.Set(name='CONCRETE_HOST',cells=ci.cells[:])
+    # Use native EdgeArray objects per instance, not a mixed tuple of Edges.
+    # Assembly-level Boolean union keeps the instance ownership of each edge.
+    rebar_instances=[]
+    if plong is not None:
+        rebar_instances.append(('LONGITUDINAL_EMBEDDED','Longitudinal-1'))
+    if pstir is not None:
+        rebar_instances.append(('STIRRUPS_EMBEDDED','Stirrups-1'))
+    if not rebar_instances:
+        raise RuntimeError('No rebar geometry imported')
+    rebar_sets=[]
+    for set_name, instance_name in rebar_instances:
+        edges=a.instances[instance_name].edges[:]
+        if len(edges)==0:
+            raise RuntimeError('No edges in '+instance_name)
+        rebar_sets.append(a.Set(name=set_name,edges=edges))
+    if len(rebar_sets)==1:
+        embedded=a.Set(name='ALL_REBAR_EMBEDDED',
+                       edges=a.instances[rebar_instances[0][1]].edges[:])
+    else:
+        embedded=a.SetByBoolean(name='ALL_REBAR_EMBEDDED',
+                                sets=tuple(rebar_sets),operation=UNION)
+    model.EmbeddedRegion(name='EMBEDDED_REBAR_IN_CONCRETE',
+                         embeddedRegion=embedded,hostRegion=host,
+                         toleranceMethod=ABSOLUTE,
+                         absoluteTolerance=1.0e-6)
+
+    bottom_surf=create_end_surface(a,ci,0.0,'BOTTOM_SURFACE')
+    top_surf=create_end_surface(a,ci,L,'TOP_SURFACE')
+    sb=cfg['supports']['bottom']
+    st=cfg['supports']['top']
+    rpb=create_reference_and_coupling(model,a,bottom_surf,sb['point_xyz'],'BOTTOM')
+    rpt=create_reference_and_coupling(model,a,top_surf,st['point_xyz'],'TOP')
+    make_bc(model,rpb,sb['fixed'],'BOTTOM')
+    make_bc(model,rpt,st['fixed'],'TOP')
+    model.StaticStep(name='Static-1',previous='Initial')
+    a.regenerate()
+
+    cae_path=os.path.join(os.path.dirname(path),CAE_NAME)
+    mdb.saveAs(pathName=cae_path)
+    print('\nSUCCESS - Saved: '+cae_path)
+    print('Concrete C3D8: %d elements (X:%d Y:%d Z:%d)' %
+          (len(pcon.elements),mesh_cfg['concrete_x'],mesh_cfg['concrete_y'],mesh_cfg['concrete_z']))
+    if plong is not None:
+        print('Longitudinal T3D2: %d elements, %d per bar' %
+              (len(plong.elements),mesh_cfg['longitudinal_x']))
+    if pstir is not None:
+        print('Stirrups T3D2: %d elements, %d per side, %d per stirrup' %
+              (len(pstir.elements),mesh_cfg['stirrup_per_side'],4*mesh_cfg['stirrup_per_side']))
+    print('Embedded region: ALL_REBAR_EMBEDDED -> CONCRETE_HOST')
+    print('Kinematic couplings (all 6 DOFs): BOTTOM_SURFACE / TOP_SURFACE')
+    print('RP positions: %s and %s' % (sb['point_xyz'],st['point_xyz']))
+    print('BC bottom: %s | BC top: %s' % (sb['fixed'],st['fixed']))
+    print('No loads or job submitted. Static-1 step is ready for loading.')
 
 
 if __name__ == '__main__':
-    main()
+    build()
