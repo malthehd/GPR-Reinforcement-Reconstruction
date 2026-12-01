@@ -1,6 +1,6 @@
 #! python 3
 # -*- coding: utf-8 -*-
-# venv: gpr-rebar-432
+# venv: gpr-rebar-422
 # r: scipy
 #
 # Rhino 8 Python 3 / Grasshopper: retain input and output names in OUTPUT_NAMES.
@@ -12,7 +12,7 @@
 Rhino 8 / Grasshopper Python 3. Reconstruction and +/-20 mm grouping happen
 in Grasshopper, NOT here. The script fits negative-amplitude hyperbolic reflections, estimates
 one common time-zero from eight longitudinal scans, transforms picks to XYZ,
-and calculates mean top/side stirrup cover and a 432 x 432 mm reference section.
+and calculates mean top/side stirrup cover and a 422 x 422 mm reference section.
 
 Transverse scans also support constrained one-sided fits for corner bars.
 These fits are geometry-guided candidates, not independent confirmations.
@@ -36,7 +36,7 @@ COLUMN_LENGTH_MM = 2950.0
 COLUMN_WIDTH_MM = COLUMN_HEIGHT_MM = 480.0
 DIELECTRIC_EPSILON = 7.8
 STIRRUP_DIAMETER_MM = 8.0
-STIRRUP_CENTRE_WIDTH_MM = STIRRUP_CENTRE_HEIGHT_MM = 432.0
+STIRRUP_CENTRE_WIDTH_MM = STIRRUP_CENTRE_HEIGHT_MM = 422.0
 LONGITUDINAL_DIAMETER_MM = 16.0
 CROSS_SCAN_FIRST_X_MM = 100.0
 MIN_TRANSVERSE_MM = 300.0
@@ -671,7 +671,7 @@ def process_sgy_folder(folder_path=None, long_diameter_mm=None):
         'modeled_side_far_cover_mm':far_cover,
     }
     if min(mean_top_cover, mean_side_cover, bottom_cover, far_cover) < 0:
-        warnings.append('Shared 432x432mm section implies negative cover; review t0 and GPR depth assumptions.')
+        warnings.append('Shared 422x422mm section implies negative cover; review t0 and GPR depth assumptions.')
     cfg_cross = dict(cfg)
     cfg_cross.update({'bar_diameter_mm':dlong,
                       'apex_window_raw_ns':CROSS_APEX_RAW_NS,
@@ -760,7 +760,7 @@ def process_sgy_folder(folder_path=None, long_diameter_mm=None):
             mean_side_cover,len(side_long),np.min(side_covers),np.max(side_covers)),
         'Inferred unscanned cover: BOTTOM=%.3fmm, SIDE-far=%.3fmm'%(
             bottom_cover,far_cover),
-        'Reference YZ stirrup centreline: Y=%.3f..%.3fmm, Z=%.3f..%.3fmm (432x432)'%(
+        'Reference YZ stirrup centreline: Y=%.3f..%.3fmm, Z=%.3f..%.3fmm (422x422)'%(
             common_Y_near,common_Y_far,common_Z_top,common_Z_bottom),
         'Top transverse individual detections: %d'%sum(p['face']=='top' for p in cross_picks),
         'Side transverse individual detections: %d'%sum(p['face']=='side' for p in cross_picks),
